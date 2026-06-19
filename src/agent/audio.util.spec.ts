@@ -1,4 +1,10 @@
-import { buildWav, parseWav, resampleToMono, concatInt16 } from './audio.util';
+import {
+  buildWav,
+  parseWav,
+  resampleToMono,
+  concatInt16,
+  mixFrames,
+} from './audio.util';
 
 describe('audio.util', () => {
   it('round-trips PCM through a WAV container', () => {
@@ -19,5 +25,27 @@ describe('audio.util', () => {
   it('concats chunks in order', () => {
     const out = concatInt16([Int16Array.from([1, 2]), Int16Array.from([3])]);
     expect(Array.from(out)).toEqual([1, 2, 3]);
+  });
+
+  describe('mixFrames', () => {
+    it('sums overlapping speakers', () => {
+      const out = mixFrames(
+        [Int16Array.from([100, -50]), Int16Array.from([25, -50])],
+        2,
+      );
+      expect(Array.from(out!)).toEqual([125, -100]);
+    });
+
+    it('clamps on overflow instead of wrapping', () => {
+      const loud = Int16Array.from([30000, -30000]);
+      const out = mixFrames([loud, loud], 2);
+      expect(Array.from(out!)).toEqual([32767, -32768]);
+    });
+
+    it('returns null when no one is speaking, passes a single speaker through', () => {
+      expect(mixFrames([], 2)).toBeNull();
+      const solo = Int16Array.from([7, 8]);
+      expect(mixFrames([solo], 2)).toBe(solo);
+    });
   });
 });

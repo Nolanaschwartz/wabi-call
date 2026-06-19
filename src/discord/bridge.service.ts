@@ -14,7 +14,6 @@ import {
   RoomEvent,
   AudioSource,
   AudioStream,
-  AudioFrame,
   LocalAudioTrack,
   TrackPublishOptions,
   TrackSource,
@@ -22,6 +21,8 @@ import {
   RemoteAudioTrack,
 } from '@livekit/rtc-node';
 import { LivekitService } from '../livekit/livekit.service';
+import { AudioSink } from '../agent/audio-sink';
+import { SpeakerMixer } from './speaker-mixer';
 
 // Discord voice is always 48kHz stereo s16le; we run LiveKit at the same rate so no resampling.
 const RATE = 48000;
@@ -72,6 +73,7 @@ export class DiscordBridge {
     const pubOpts = new TrackPublishOptions();
     pubOpts.source = TrackSource.SOURCE_MICROPHONE;
     await room.localParticipant!.publishTrack(track, pubOpts);
+    const sink = new AudioSink(source, RATE, CHANNELS);
 
     // --- Discord: join the voice channel ---
     const connection = joinVoiceChannel({
@@ -89,8 +91,15 @@ export class DiscordBridge {
 
     let closed = false; // set on hangup; stops captures into a torn-down LiveKit source
 
-    // Discord -> LiveKit: decode each speaker's Opus to PCM, push frames into the mic source.
+    // Discord -> LiveKit: decode each speaker separately and feed the mixer, which
+    // combines simultaneous talkers into one steady 48kHz stereo stream.
+    const FRAME_LEN = FRAME_SAMPLES * CHANNELS; // int16s per 20ms frame (960 * 2)
+    const mixer = new SpeakerMixer(FRAME_LEN);
+    const subscribed = new Set<string>(); // opus-stream dedup (a transport concern)
+
     connection.receiver.speaking.on('start', (userId) => {
+      if (subscribed.has(userId)) return;
+      subscribed.add(userId);
       const opus = connection.receiver.subscribe(userId, {
         end: { behavior: EndBehaviorType.AfterSilence, duration: 1000 },
       });
@@ -102,20 +111,30 @@ export class DiscordBridge {
       opus.pipe(decoder);
       decoder.on('data', (pcm: Buffer) => {
         if (closed) return;
-        const samples = new Int16Array(
-          pcm.buffer,
-          pcm.byteOffset,
-          pcm.length / 2,
+        const frame = new Int16Array(FRAME_LEN); // fresh offset-0 buffer (copy)
+        frame.set(
+          new Int16Array(
+            pcm.buffer,
+            pcm.byteOffset,
+            Math.min(pcm.length / 2, FRAME_LEN),
+          ),
         );
-        // Fire-and-forget; swallow InvalidState if the source closed mid-frame on hangup.
-        source
-          .captureFrame(
-            new AudioFrame(samples, RATE, CHANNELS, samples.length / CHANNELS),
-          )
-          .catch(() => {});
+        mixer.feed(userId, frame);
       });
       decoder.on('error', (e) => this.log.warn(`decoder: ${e.message}`));
+      opus.on('end', () => {
+        subscribed.delete(userId);
+        mixer.drop(userId); // stops after 1s silence; re-added on next 'start'
+      });
     });
+
+    // Mixer tick: every 20ms pull one mixed frame and write it to LiveKit via the sink.
+    // ponytail: setInterval clock; jitter is absorbed by the AudioSource queue.
+    const mixTimer = setInterval(() => {
+      if (closed) return;
+      const mixed = mixer.tick();
+      if (mixed) void sink.write(mixed); // sink owns offset-0 framing + close-race
+    }, 20);
 
     // LiveKit -> Discord: feed remote participant PCM into one raw stream the player drains.
     const pcmOut = new Readable({ read() {} });
@@ -150,6 +169,7 @@ export class DiscordBridge {
     this.log.log(`bridge up: #${channel.name} <-> LiveKit ${roomName}`);
     this.sessions.set(guildId, () => {
       closed = true; // stop captures/forwarding before tearing down the source
+      clearInterval(mixTimer);
       try {
         connection.destroy();
       } catch {}

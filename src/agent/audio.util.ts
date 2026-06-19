@@ -104,3 +104,20 @@ export function concatInt16(chunks: Int16Array[]): Int16Array {
   }
   return out;
 }
+
+// Sum equal-length PCM frames into one, clamped to int16 (so overlapping speakers don't
+// wrap on overflow). Returns null if there's nothing to mix. Single frame is passed through.
+export function mixFrames(
+  frames: Int16Array[],
+  len: number,
+): Int16Array | null {
+  if (frames.length === 0) return null;
+  if (frames.length === 1) return frames[0];
+  const acc = new Int32Array(len);
+  for (const f of frames) for (let i = 0; i < len; i++) acc[i] += f[i];
+  const out = new Int16Array(len);
+  for (let i = 0; i < len; i++) {
+    out[i] = acc[i] > 32767 ? 32767 : acc[i] < -32768 ? -32768 : acc[i];
+  }
+  return out;
+}
