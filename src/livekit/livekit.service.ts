@@ -6,7 +6,11 @@ export class LivekitService {
   private readonly key = req('LIVEKIT_API_KEY');
   private readonly secret = req('LIVEKIT_API_SECRET');
   // RoomServiceClient talks HTTP(S); LIVEKIT_URL can be ws(s):// — SDK handles both.
-  readonly rooms = new RoomServiceClient(req('LIVEKIT_URL'), this.key, this.secret);
+  readonly rooms = new RoomServiceClient(
+    req('LIVEKIT_URL'),
+    this.key,
+    this.secret,
+  );
 
   // Mint a join token. Rooms auto-create on first join, so no create step needed.
   async createToken(identity: string, room: string): Promise<string> {
